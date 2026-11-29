@@ -15,6 +15,14 @@ config.toml layout:
     cheapest = "local-qwen"
     fast = "or-haiku"
     best-reasoning = "or-opus"
+    # A list is a fallback chain: try each in order until one answers.
+    sturdy = ["or-deepseek-free", "or-haiku", "local-qwen"]
+    decider = ["or-decider-free", "or-decider", "local-qwen"]
+
+    [models.backends.or-decider-free]
+    provider = "openrouter"
+    api = "decisions"                # OpenRouter Decisions API (anya.decide), not chat
+    model = "perplexity/pplx-decider-v1.3:free"
 
     [models.backends.or-haiku]
     provider = "openrouter"          # sugar: openai-compat with OR base_url + OPENROUTER_API_KEY
@@ -59,6 +67,10 @@ import structlog
 
 
 OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
+# The Decisions API is a separate (alpha) surface: POST {base}/decisions.
+OPENROUTER_DECISIONS_BASE_URL = 'https://openrouter.ai/api/alpha'
+# Backend APIs: 'chat' (completions, used by inference()) or 'decisions' (anya.decide only).
+BACKEND_APIS = ('chat', 'decisions')
 
 # Defaults for non-secret settings, kept here as the single source of truth. Each maps to a
 # config.toml field; modules read these via get_config() rather than os.environ.
@@ -80,6 +92,9 @@ class BackendConfig:
     provider is one of {'anthropic', 'openai'}. The 'openrouter' label is sugar
     in config.toml; it is normalized to provider='openai' with OR defaults filled
     in (base_url + OPENROUTER_API_KEY).
+
+    api is 'chat' (the default) or 'decisions': a decision model, served by a
+    Decisions endpoint at {base_url}/decisions and usable only through anya.decide.
     '''
 
     name: str
@@ -87,6 +102,7 @@ class BackendConfig:
     model: str
     api_key: str | None = None
     base_url: str | None = None
+    api: str = 'chat'
 
 
 @dataclass(frozen=True)
@@ -126,7 +142,7 @@ class AnyaConfig:
     '''Top-level Anya instance config.'''
 
     backends: dict[str, BackendConfig] = field(default_factory=dict)
-    aliases: dict[str, str] = field(default_factory=dict)
+    aliases: dict[str, str | list[str]] = field(default_factory=dict)  # a list is a fallback chain
     default: str | None = None
     email: EmailConfig = field(default_factory=EmailConfig)
     fetch: FetchConfig = field(default_factory=FetchConfig)
@@ -135,31 +151,46 @@ class AnyaConfig:
 
     def resolve(self, selector: str | None) -> BackendConfig:
         '''
-        Resolve a selector (alias name or backend name) to a BackendConfig.
+        Resolve a selector (alias name or backend name) to a BackendConfig: the first
+        link of its fallback chain (see resolve_chain).
 
         If selector is None, falls back to self.default, then to any backend
         named "default", then errors.
         '''
+        return self.resolve_chain(selector)[0]
+
+    def resolve_chain(self, selector: str | None) -> list[BackendConfig]:
+        '''
+        Resolve a selector to its fallback chain: the backends to try, in order.
+
+        An alias maps to a backend name, another alias, or a list of either; lists
+        are flattened depth-first and repeats dropped, so a chain can reuse another
+        alias (e.g. `sturdy = ["free", "fast"]` where `fast` is itself an alias).
+        '''
         if selector is None:
             selector = self.default or 'default'
+        chain: list[BackendConfig] = []
 
-        # Walk alias chain (max 8 hops to catch cycles).
-        seen: set[str] = set()
-        cur = selector
-        for _ in range(8):
-            if cur in self.backends:
-                return self.backends[cur]
-            if cur in seen:
-                raise ValueError(f'Alias cycle detected at {cur!r}')
-            seen.add(cur)
-            if cur in self.aliases:
-                cur = self.aliases[cur]
-                continue
-            break
-        raise ValueError(
-            f'Unknown model selector {selector!r}. '
-            f'Known backends: {sorted(self.backends)}; aliases: {sorted(self.aliases)}'
-        )
+        def walk(name: str, path: tuple[str, ...]) -> None:
+            if name in self.backends:
+                if self.backends[name] not in chain:
+                    chain.append(self.backends[name])
+                return
+            if name in path:
+                raise ValueError(f'Alias cycle detected at {name!r}')
+            if len(path) >= 8:
+                raise ValueError(f'Alias nesting too deep at {name!r}')
+            if name not in self.aliases:
+                raise ValueError(
+                    f'Unknown model selector {name!r}'
+                    + (f' (in alias {path[-1]!r})' if path else '')
+                    + f'. Known backends: {sorted(self.backends)}; aliases: {sorted(self.aliases)}')
+            target = self.aliases[name]
+            for t in ([target] if isinstance(target, str) else target):
+                walk(t, (*path, name))
+
+        walk(selector, ())
+        return chain
 
 
 def _expand_env(value: str | None) -> str | None:
@@ -193,25 +224,35 @@ def _parse_backend(name: str, spec: dict) -> BackendConfig:
         _warn_literal_secret(name, 'api_key', raw_api_key)
 
     provider = str(spec.get('provider', '')).lower()
+    api = str(spec.get('api', 'chat')).lower()
+    if api not in BACKEND_APIS:
+        raise ValueError(f'Backend {name!r}: api must be one of {"|".join(BACKEND_APIS)}, got {api!r}')
     if provider == 'openrouter':
         # Sugar: normalize to openai with OR defaults filled in.
+        default_base = OPENROUTER_DECISIONS_BASE_URL if api == 'decisions' else OPENROUTER_BASE_URL
         return BackendConfig(
             name=name,
             provider='openai',
             model=str(spec.get('model', '')),
             api_key=_expand_env(raw_api_key) or os.environ.get('OPENROUTER_API_KEY'),
-            base_url=_expand_env(spec.get('base_url')) or OPENROUTER_BASE_URL,
+            base_url=_expand_env(spec.get('base_url')) or default_base,
+            api=api,
         )
     if provider not in ('anthropic', 'openai'):
         raise ValueError(
             f'Backend {name!r}: provider must be openrouter|openai|anthropic, got {provider!r}'
         )
+    base_url = _expand_env(spec.get('base_url'))
+    if api == 'decisions' and (provider != 'openai' or not base_url):
+        raise ValueError(f'Backend {name!r}: a decisions backend needs provider "openrouter", '
+                         'or provider "openai" with a base_url')
     return BackendConfig(
         name=name,
         provider=provider,
         model=str(spec.get('model', '')),
         api_key=_expand_env(raw_api_key) or _default_api_key_env(provider),
-        base_url=_expand_env(spec.get('base_url')),
+        base_url=base_url,
+        api=api,
     )
 
 
@@ -289,7 +330,8 @@ def load_config(path: Path | None = None) -> AnyaConfig:
 
     models = data.get('models', {})
     backends_raw = models.get('backends', {})
-    aliases = {str(k): str(v) for k, v in models.get('aliases', {}).items()}
+    aliases = {str(k): [str(x) for x in v] if isinstance(v, list) else str(v)
+               for k, v in models.get('aliases', {}).items()}
     default = models.get('default')
 
     backends = {name: _parse_backend(name, spec) for name, spec in backends_raw.items()}

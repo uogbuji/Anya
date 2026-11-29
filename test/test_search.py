@@ -28,8 +28,9 @@ def test_parse_tavily_normalizes_results():
     ]}
     out = _parse_tavily(data)
     assert out == [
-        {'title': 'Acme hiring RevOps', 'url': 'https://acme.example/jobs', 'snippet': 'HubSpot admin wanted'},
-        {'title': 'Beta Co', 'url': 'https://beta.example', 'snippet': ''},
+        {'title': 'Acme hiring RevOps', 'url': 'https://acme.example/jobs', 'snippet': 'HubSpot admin wanted',
+         'published': ''},
+        {'title': 'Beta Co', 'url': 'https://beta.example', 'snippet': '', 'published': ''},
     ]
 
 
@@ -42,7 +43,8 @@ def test_parse_brave_normalizes_results():
         {'title': 'RevOps thread', 'url': 'https://reddit.example/r/revops', 'description': 'hubspot tips'},
     ]}}
     out = _parse_brave(data)
-    assert out == [{'title': 'RevOps thread', 'url': 'https://reddit.example/r/revops', 'snippet': 'hubspot tips'}]
+    assert out == [{'title': 'RevOps thread', 'url': 'https://reddit.example/r/revops', 'snippet': 'hubspot tips',
+                    'published': ''}]
 
 
 def test_parse_brave_missing_web_key():
@@ -84,3 +86,43 @@ def test_create_searcher_dispatch():
     assert isinstance(create_searcher('brave', max_results=1), BraveSearchFetcher)
     with pytest.raises(ValueError, match='Unknown search provider'):
         create_searcher('nope')
+
+
+@pytest.mark.parametrize('days, window', [
+    (None, None), (1, ('day', 'pd')), (3, ('week', 'pw')), (7, ('week', 'pw')),
+    (20, ('month', 'pm')), (200, ('year', 'py')), (1000, None),
+])
+def test_recency_window(days, window):
+    from anya.fetchers.search import recency_window
+    assert recency_window(days) == window
+
+
+def _capture_client(seen: dict, payload: dict):
+    import httpx
+
+    def handler(request):
+        seen['request'] = request
+        return httpx.Response(200, json=payload)
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def test_tavily_sends_time_range_and_returns_items():
+    import json
+    seen = {}
+    client = _capture_client(seen, {'results': [{'title': 'T', 'url': 'https://t.example', 'content': 's',
+                                                 'published_date': '2026-11-20'}]})
+    r = asyncio.run(TavilySearchFetcher(api_key='k', max_results=5, client=client).search('q', max_age_days=10))
+    assert json.loads(seen['request'].content)['time_range'] == 'month'
+    assert r.items == [{'title': 'T', 'url': 'https://t.example', 'snippet': 's', 'published': '2026-11-20'}]
+    assert 'Published: 2026-11-20' in r.markdown
+
+
+def test_brave_sends_freshness_only_when_asked():
+    seen = {}
+    payload = {'web': {'results': [{'title': 'B', 'url': 'https://b.example', 'description': 'd'}]}}
+    s = BraveSearchFetcher(api_key='k', max_results=5, client=_capture_client(seen, payload))
+    asyncio.run(s.search('q', max_age_days=5))
+    assert seen['request'].url.params['freshness'] == 'pw'
+    r = asyncio.run(s.search('q'))
+    assert 'freshness' not in seen['request'].url.params
+    assert r.items[0]['url'] == 'https://b.example'

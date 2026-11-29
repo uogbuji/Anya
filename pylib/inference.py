@@ -9,6 +9,9 @@ the executor sets before spawning it:
 - ANYA_CONFIG_FILE: path to the Anya config.toml (optional)
 - ANYA_JOB_ID, ANYA_JOB_PATH: informational, also passed through
 
+A model alias may name a fallback chain (a list of backends in config.toml); see
+anya.cascade. Pass third-party text wrapped in untrusted() to have it fenced.
+
 Usage from a controller:
 
     from anya import inference
@@ -27,9 +30,10 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from anya.cascade import run_chain
 from anya.config import AnyaConfig, BackendConfig, get_config
-from anya.llm import InferenceProtocolError, UpstreamAPIError, complete
-from anya.prompts import package_prompt, render_prompt
+from anya.llm import InferenceProtocolError, UpstreamAPIError, _check_kwargs, complete
+from anya.prompts import package_prompt, render_prompt, untrusted
 
 
 def default_system_prompt() -> str:
@@ -80,7 +84,8 @@ async def inference(
     - context:  template params for the prompt; consumed by str.format
     - model:    alias or backend name (resolved via config.toml). Optional;
                 falls back to the config's [models] default, then to a backend
-                named "default".
+                named "default". An alias naming a list is a fallback chain;
+                decision backends (api = "decisions") in it are skipped.
     - system:   override the default safety/system prompt (packaged in
                 anya/resources/inference.loom.toml)
     - response_schema: when given, the call returns a parsed JSON dict
@@ -90,23 +95,31 @@ async def inference(
     - extra:    forbidden tool-call kwargs raise InferenceProtocolError;
                 anything else is currently ignored
     '''
+    _check_kwargs(extra)  # before the chain, so a refused kwarg never looks like a backend failure
     context = context or {}
     cfg = _get_config()
-    backend: BackendConfig = cfg.resolve(model)
+    chain: list[BackendConfig] = [b for b in cfg.resolve_chain(model) if getattr(b, 'api', 'chat') == 'chat']
+    if not chain:
+        raise ValueError(f'Model selector {model!r} names only decision backends; use anya.decide for those')
 
     user = render_prompt(_prompts_path(), promptid, context)
     base_system = system if system is not None else default_system_prompt()
     sys_prompt = _augment_system_prompt(base_system, now or date.today())
 
-    return await complete(
-        backend,
-        sys_prompt,
-        user,
-        response_schema=response_schema,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        **extra,
-    )
+    async def attempt(backend: BackendConfig, *, max_retries: int | None, budget: float | None) -> str | dict:
+        return await complete(
+            backend,
+            sys_prompt,
+            user,
+            response_schema=response_schema,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            max_retries=max_retries,
+            budget=budget,
+            **extra,
+        )
+
+    return await run_chain(chain, attempt, what=f'inference({promptid!r})')
 
 
-__all__ = ['inference', 'InferenceProtocolError', 'UpstreamAPIError']
+__all__ = ['inference', 'untrusted', 'InferenceProtocolError', 'UpstreamAPIError']

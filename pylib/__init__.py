@@ -3,7 +3,8 @@
 import os
 
 from anya.__about__ import __version__
-from anya.inference import InferenceProtocolError, UpstreamAPIError, inference
+from anya.decide import decide
+from anya.inference import InferenceProtocolError, UpstreamAPIError, inference, untrusted
 from anya.logs import configure_logging
 
 # Running as a controller under the executor: keep logs off stdout (the report) and
@@ -11,4 +12,4 @@ from anya.logs import configure_logging
 if os.environ.get('ANYA_JOB_ID'):
     configure_logging()
 
-__all__ = ['inference', 'InferenceProtocolError', 'UpstreamAPIError', '__version__']
+__all__ = ['inference', 'decide', 'untrusted', 'InferenceProtocolError', 'UpstreamAPIError', '__version__']

@@ -30,6 +30,9 @@ class FetchResult:
     title: str | None = None
     success: bool = True
     error: str | None = None
+    # Searchers also fill this with the normalized results ({title, url, snippet, published}),
+    # so a controller can handle each result without parsing the markdown back.
+    items: list[dict] | None = None
 
 
 class WebFetcher(Protocol):

@@ -9,12 +9,22 @@ rendered with the context dict provided at the call site.
 WordLoom's file/dir/glob inclusion feature is enabled so a prompt entry can
 pull in supporting text without the controller having to assemble it.
 
+Untrusted values (web pages, search results, anything a third party wrote) can be
+passed wrapped in untrusted(): the renderer fences them in <untrusted>...</untrusted>
+markers, which the default system prompt tells the model to treat as data, never as
+instructions. Fencing happens per placeholder, via WordLoom's template() (a PEP 750
+Template), so the prompt author's own text is never fenced and a value can't close
+its own fence early.
+
 Anya's own prompts (e.g. the default system prompt) live in the package, under
 anya/resources/; see package_prompt().
 '''
 
+import re
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from string.templatelib import Interpolation
 
 import wordloom
 
@@ -45,12 +55,55 @@ def _section_keys(items: dict[str, wordloom.language_item]) -> list[str]:
     return sorted(k for k, v in items.items() if k != str(v))
 
 
+@dataclass(frozen=True)
+class Untrusted:
+    '''A prompt value from outside the trust boundary; see untrusted().'''
+
+    text: str
+    label: str = ''
+
+
+def untrusted(value, label: str = '') -> Untrusted:
+    '''
+    Mark a prompt context value as untrusted (third-party text such as a fetched page
+    or search results). render_prompt() fences it so the model treats it as data.
+    label is an optional short name shown on the fence, e.g. 'search-results'.
+    '''
+    return Untrusted(str(value), label)
+
+
+# Any spelling of an opening or closing fence tag inside untrusted text.
+_FENCE_TAG_RE = re.compile(r'<(/?)(untrusted)', re.IGNORECASE)
+_LABEL_OK_RE = re.compile(r'[^A-Za-z0-9 _.:-]')
+
+
+def fence(value: Untrusted) -> str:
+    '''
+    Wrap an untrusted value in <untrusted> markers. Fence tags inside the text are
+    defanged (`<untrusted` → `<\u200buntrusted`), so the text can't end its own fence.
+    '''
+    body = _FENCE_TAG_RE.sub(lambda m: f'<{m.group(1)}\u200b{m.group(2)}', value.text)
+    label = _LABEL_OK_RE.sub('', value.label)[:64]
+    opener = f'<untrusted label="{label}">' if label else '<untrusted>'
+    return f'{opener}\n{body}\n</untrusted>'
+
+
+def _fill(part) -> str:
+    if isinstance(part, str):
+        return part
+    assert isinstance(part, Interpolation)
+    return fence(part.value) if isinstance(part.value, Untrusted) else format(part.value, '')
+
+
 def render_prompt(path: Path, promptid: str, context: dict) -> str:
-    '''Resolve a promptid against a loom file and render with the given context.'''
+    '''
+    Resolve a promptid against a loom file and render with the given context.
+    Values wrapped in untrusted() are fenced; all others are inserted as-is.
+    '''
     loom = load_prompts(path)
     if promptid not in loom:
         raise KeyError(f'Prompt {promptid!r} not found in {path}. Available: {_section_keys(loom)}')
-    return loom[promptid].render(**context)
+    return ''.join(_fill(p) for p in loom[promptid].template(**context))
 
 
 def package_prompt(name: str, promptid: str, context: dict | None = None) -> str:

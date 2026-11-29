@@ -8,9 +8,23 @@ For interim changes not yet earmarked for a particular release, can use this hea
 
 Note: versions before 0.4.0 were never formally released; their entries are kept as a working log.
 
-## [0.4.0] - 20261124: Python 3.14 version floor bump, and concomitant fixes.
+## [Unreleased] - 0.5.0: Model fallback chains, decision models, fenced untrusted prompt values, recent-only search.
 
-Will be the first actual GitHub release.
+### Added
+- **Model fallback chains.** A `[models.aliases]` entry can be a list of backends (or other aliases); `inference()` tries each in order until one answers. A backend that fails as unavailable (timeout, no connection, HTTP 401/402/403/404/408/429 or 5xx) is skipped for the rest of the job run; links other than the last run without SDK retries; a chain shares one 360s budget. See `anya.cascade`. `AnyaConfig.resolve_chain()` returns a selector's chain; `resolve()` still returns its first backend.
+- **Decision models: `anya.decide.decide(state, questions, model=...)`**, with question builders `noul()`, `choice()`, `score()`. Backends marked `api = "decisions"` are called on OpenRouter's (alpha) Decisions API (`POST /api/alpha/decisions`); a chat backend in the chain stands in through structured output, with its answer mapped onto the same shape. Declined or malformed answers come back as `{'type': 'refusal'}`. Defaults to the `decider` alias. `decide` is also exported from `anya`.
+- **`untrusted(value, label)`** (from `anya` or `anya.prompts`): prompt values wrapped in it are fenced in `<untrusted>` markers, with any fence tags inside defanged, and the default system prompt tells the model to treat fenced text as data, never instructions.
+- Searchers take `max_age_days=` (rounded up to a day, week, month, or year: Tavily `time_range`, Brave `freshness`), also on `search_web()`. Results now also come back as `FetchResult.items` (`{title, url, snippet, published}`), and the markdown shows a `Published:` line when the provider gives a date.
+- `UpstreamAPIError.status`: the HTTP status, or `None` for a timeout or connection failure.
+- `complete()` takes `max_retries=` and `budget=` (defaults: the module limits, read at call time).
+
+### Changed
+- **Requires WordLoom 0.11.0.** Prompts render through WordLoom's `template()` (PEP 750). Placeholders must be plain `{name}`: attribute/index access, conversions, and format specs now raise `ValueError` when a prompts file loads.
+- `WebSearcher.search()` takes an optional keyword `max_age_days`. `search_web()` leaves it out when it isn't set, so custom searchers without it keep working.
+
+## [0.4.0] - 20261127: Python 3.14 version floor bump, and concomitant fixes.
+
+The first proper GitHub release.
 
 ### Added
 - `anya test [--job_dir=job] [--args='...']` runs the tests that live in a job directory (e.g. `job/_lib/test/`), which anya's own `pytest` run no longer collects. pytest runs in a subprocess with the job root first on `PYTHONPATH`, as the executor sets it for controllers, so job tests can `from _lib import ...` without a `sys.path` conftest.

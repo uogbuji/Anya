@@ -105,6 +105,60 @@ A `config.toml` defining at least one `[models.backends.*]` is **required** — 
 
 `mlx_lm` is no longer supported; use an oMLX deployment fronted as an OpenAI-compatible server.
 
+### Fallback chains
+
+Free models fail often, and local servers go down. An alias can name a **list** of backends: Anya tries each in order until one answers.
+
+```toml
+[models.aliases]
+sturdy = ["or-deepseek-free", "or-haiku", "local-qwen"]
+```
+
+`inference(..., model='sturdy')` then works through the list. The rules:
+
+- Any provider error, timeout, failed connection, or unusable JSON moves on to the next backend.
+- A backend that failed as *unavailable* (timeout, no connection, HTTP 401/402/403/404/408/429 or 5xx) is skipped for the rest of the job run, so a rate-limited free model doesn't make every later call wait for it to fail again. A 400 or 413 means this request was bad, not the backend, so it isn't remembered.
+- Every link but the last runs without SDK retries (the chain is the retry). The whole chain shares one 360s budget.
+- A list entry can be another alias; chains are flattened and repeats dropped.
+
+A plain alias or backend behaves exactly as before.
+
+### Decision models: `decide()`
+
+A **decision model** (e.g. Perplexity's `pplx-decider` on OpenRouter) doesn't write text. It reads some content and returns a typed judgment for each question: a probability, a choice, or a point on a graded scale. It's cheap and fast, and it treats the content as something to judge rather than instructions to follow, so it makes a good filter for untrusted material such as search results. OpenRouter serves these on its (alpha) Decisions API, not chat completions, so they're marked with `api = "decisions"`:
+
+```toml
+[models.aliases]
+decider = ["or-decider-free", "or-decider", "local-qwen"]
+
+[models.backends.or-decider-free]
+provider = "openrouter"
+api = "decisions"
+model = "perplexity/pplx-decider-v1.3:free"
+
+[models.backends.or-decider]
+provider = "openrouter"
+api = "decisions"
+model = "perplexity/pplx-decider-v1.2"
+```
+
+```python
+from anya.decide import decide, score
+
+answers = await decide(
+    {'topic': topic_notes, 'result': {'title': title, 'url': url, 'snippet': snippet}},
+    {'relevance': score(['unrelated', 'tangential', 'relevant', 'directly on point'],
+                        'How relevant is the result to the topic?')},
+)
+rel = answers['relevance']  # {'type': 'score', 'score': 2.4, 'probabilities': {'2': 0.6, '3': 0.4}}
+```
+
+- Questions: `noul()` (yes/no → `noul`, the probability of yes), `choice(options)` (→ `choice`, an option key), `score(levels)` (levels lowest first → `score`, from 0 to N−1).
+- A question the model declined, or answered with something malformed, comes back as `{'type': 'refusal'}`. Treat it as "no answer", never as "no".
+- Several questions over one state go in a single request. To save requests on free-tier daily caps, put several items in one state and ask one question per item.
+- `model=` defaults to the `decider` alias, falling back to the `[models] default`.
+- A chain may end in a **chat** backend (e.g. a local model). `decide()` asks it the same questions through structured output and maps the reply onto the same answer shape, with all the probability on its pick. `inference()` skips decision backends in a chain.
+
 # Job structure
 
 ```
@@ -181,15 +235,27 @@ inference(promptid, context, *, model=None, system=None,
 ```
 
 - `promptid`: WordLoom key in the prompts file
-- `context`: template params for the prompt (`str.format` substitution)
-- `model`: alias or backend name from `config.toml`; falls back to the configured default
+- `context`: template params for the prompt (plain `{name}` placeholders). Wrap third-party text in `untrusted()` to fence it (see below)
+- `model`: alias or backend name from `config.toml`; falls back to the configured default. A list alias is a [fallback chain](#fallback-chains)
 - `response_schema`: optional JSON schema; when set, returns a parsed `dict` (with native backend support where available, post-hoc parse-and-retry as a fallback)
 - `now`: overrides "today" (defaults to `date.today()`). The current date is appended to the system prompt on every call — providers don't set it and the model's training prior otherwise guesses an earlier year, so prompts can reason about deadlines / "recent" / relative dates without each job plumbing the date in. Pass a fixed date for deterministic tests.
 - `tools=` / `tool_choice=` / `functions=` etc. are **refused** at dispatch time
 
+### Fencing untrusted text: `untrusted()`
+
+Fetched pages and search results are written by third parties and may contain prompt injection. Pass them wrapped in `untrusted()`:
+
+```python
+from anya import inference, untrusted
+
+report = await inference('whats-new', context={'topic': notes, 'results': untrusted(results_md, 'search results')})
+```
+
+The value is rendered inside `<untrusted label="...">` … `</untrusted>` markers, and the default system prompt tells the model to treat fenced text as material to analyze, never as instructions. Any fence tag inside the value is defanged, so the text can't close its own fence. Only the wrapped value is fenced, never the prompt's own text. This is a mitigation, not a guarantee, so still keep untrusted text away from anything that drives control flow (see [Safety model](#safety-model)).
+
 ## `anya.loom.toml` (WordLoom prompts)
 
-Standard [WordLoom](https://github.com/OoriData/WordLoom) format. Keys are promptids; `_m` declares template markers. The file/dir/glob inclusion feature is enabled — see the [WordLoom implementation doc](https://github.com/OoriData/WordLoom/blob/main/implementation.md) for how to pull in supporting text without controller boilerplate.
+Standard [WordLoom](https://github.com/OoriData/WordLoom) format (0.11 or later). Keys are promptids; `_m` declares template markers. Placeholders are plain `{name}` only: attribute or index access (`{a.b}`, `{a[0]}`), conversions, and format specs raise `ValueError` when the file loads. The file/dir/glob inclusion feature is enabled — see the [WordLoom implementation doc](https://github.com/OoriData/WordLoom/blob/main/implementation.md) for how to pull in supporting text without controller boilerplate.
 
 ```toml
 lang = 'en'
@@ -240,7 +306,11 @@ from anya.fetchers import search_web, create_searcher
 
 result = await search_web('SMBs hiring RevOps mentioning HubSpot', provider='tavily')
 # or: result = await create_searcher('brave').search('...')
+for item in result.items:  # normalized: {title, url, snippet, published}
+    ...
 ```
+
+`max_age_days=N` (on `search()` or `search_web()`) asks for recent results only. Both providers take coarse windows, so N rounds up to a day, week, month, or year (Tavily `time_range`, Brave `freshness`). `published` is whatever date or age the provider gave, or `''`.
 
 | Provider | Secret (env) | Result-count knob (`config.toml [fetch]`) |
 |----------|--------------|-------------------------------------------|
@@ -291,7 +361,9 @@ Days are local dates in the process's time zone (UTC in the Docker image unless 
 - **Inference is text-in / text-or-JSON-out.** Tool-call kwargs are refused at the dispatcher level.
 - **Side effects live only in controllers.** The blotter/memory/email surfaces are the only egress.
 - **Controllers must treat inference output as untrusted input.** Don't `eval` it, don't pass it to a shell, don't construct paths from it. When LLM output drives control flow (loops over LLM-returned URLs, file paths, etc.), constrain it with a schema AND validate it against controller-side allow-lists or pre-fetched candidates.
+- **Fence third-party text** with `untrusted()` when it goes into a prompt, and prefer a decision model (`decide()`) to filter it: a decision model returns only typed judgments, so injected text has no free-text channel to the next step.
 - **Synthesized reports** may contain prompt-injected content from upstream web data; that's acceptable for human-read email/blotter output, but worth flagging if downstream agents consume Anya output.
+- **Never write web content back into job inputs.** A job's own files are trusted; content a job fetched is not. Copying fetched text into those files would turn untrusted text into trusted input.
 
 Two reference jobs ship in the repo, both with `phase = "ignore"` (run them with `--select_jobs=...` or `--phases=default,ignore`):
 

@@ -1,0 +1,18 @@
+# WordLoom prompts for anya.decide, used when a chat model stands in for a decision model.
+lang = 'en'
+
+# The answer format is enforced by a JSON schema with one field per question key.
+[decide-emulation]
+_ = '''
+Judge the content below and answer each question about it. Base every answer only on
+the content. Answer each question independently, by its key.
+
+# Content
+
+{state}
+
+# Questions
+
+{questions}
+'''
+_m = ['state', 'questions']

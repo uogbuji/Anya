@@ -45,10 +45,17 @@ class InferenceProtocolError(Exception):
 
 class UpstreamAPIError(Exception):
     '''
-    Raised when the upstream LLM provider returns an error (HTTP non-2xx).
-    Wraps the provider's response in a single concise message so a controller
-    failure doesn't print a 50-line traceback into the user's email.
+    Raised when the upstream LLM provider returns an error (HTTP non-2xx), times out,
+    or can't be reached. Wraps the provider's response in a single concise message so
+    a controller failure doesn't print a 50-line traceback into the user's email.
+
+    status is the HTTP status, or None for a timeout or connection failure. Model
+    fallback chains use it to tell an unavailable backend from a bad request.
     '''
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 def _extract_provider_error(payload: Any) -> str:
@@ -88,7 +95,7 @@ def _wrap_openai_error(backend: BackendConfig, exc: Exception) -> UpstreamAPIErr
             body = None
     msg = _extract_provider_error(body) or str(exc)
     where = backend.base_url or '(openai)'
-    return UpstreamAPIError(f'{backend.name} via {where}: HTTP {status} — {msg}')
+    return UpstreamAPIError(f'{backend.name} via {where}: HTTP {status} — {msg}', status=status)
 
 
 def _wrap_anthropic_error(backend: BackendConfig, exc: Exception) -> UpstreamAPIError:
@@ -101,7 +108,7 @@ def _wrap_anthropic_error(backend: BackendConfig, exc: Exception) -> UpstreamAPI
         except Exception:  # noqa: BLE001
             body = None
     msg = _extract_provider_error(body) or str(exc)
-    return UpstreamAPIError(f'{backend.name} (anthropic): HTTP {status} — {msg}')
+    return UpstreamAPIError(f'{backend.name} (anthropic): HTTP {status} — {msg}', status=status)
 
 
 def strict_compatible(schema: Any) -> bool:
@@ -148,6 +155,8 @@ async def complete(
     response_schema: dict | None = None,
     max_tokens: int = 4096,
     temperature: float | None = None,
+    max_retries: int | None = None,
+    budget: float | None = None,
     **extra: Any,
 ) -> str | dict:
     '''
@@ -155,8 +164,14 @@ async def complete(
 
     On schema requests where the backend doesn't return parseable JSON, we retry
     once with a "your previous reply was not valid JSON" nudge, then raise.
+
+    max_retries (SDK retries) and budget (seconds for the whole call) default to the
+    module limits; a fallback chain lowers them so one dead backend can't use up the
+    time the next one needs.
     '''
     _check_kwargs(extra)
+    max_retries = MAX_RETRIES if max_retries is None else max_retries
+    budget = CALL_BUDGET if budget is None else budget
 
     match backend.provider:
         case 'anthropic':
@@ -166,11 +181,11 @@ async def complete(
         case _:
             raise ValueError(f'Unknown provider: {backend.provider!r}')
     try:
-        async with asyncio.timeout(CALL_BUDGET):
-            return await call(backend, system, user, response_schema, max_tokens, temperature)
+        async with asyncio.timeout(budget):
+            return await call(backend, system, user, response_schema, max_tokens, temperature, max_retries)
     except TimeoutError:
         raise UpstreamAPIError(
-            f'{backend.name}: no complete response within {CALL_BUDGET:.0f}s (including retries)') from None
+            f'{backend.name}: no complete response within {budget:.0f}s (including retries)') from None
 
 
 async def _anthropic(
@@ -180,6 +195,7 @@ async def _anthropic(
     schema: dict | None,
     max_tokens: int,
     temperature: float | None,
+    max_retries: int = MAX_RETRIES,
 ) -> str | dict:
     from anthropic import APIConnectionError, APIStatusError, APITimeoutError, AsyncAnthropic
 
@@ -195,7 +211,7 @@ async def _anthropic(
     tool_name = 'emit_result'
     try:
         async with AsyncAnthropic(api_key=backend.api_key, base_url=backend.base_url,
-                                  timeout=REQUEST_TIMEOUT, max_retries=MAX_RETRIES) as client:
+                                  timeout=REQUEST_TIMEOUT, max_retries=max_retries) as client:
             if schema is None:
                 msg = await client.messages.create(**params)
                 return msg.content[0].text
@@ -233,6 +249,7 @@ async def _openai(
     schema: dict | None,
     max_tokens: int,
     temperature: float | None,
+    max_retries: int = MAX_RETRIES,
 ) -> str | dict:
     from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI
 
@@ -252,7 +269,7 @@ async def _openai(
 
     try:
         async with AsyncOpenAI(base_url=backend.base_url, api_key=backend.api_key or 'not-needed',
-                               timeout=REQUEST_TIMEOUT, max_retries=MAX_RETRIES) as client:
+                               timeout=REQUEST_TIMEOUT, max_retries=max_retries) as client:
             if schema is None:
                 resp = await client.chat.completions.create(**params)
                 return resp.choices[0].message.content or ''

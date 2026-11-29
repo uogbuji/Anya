@@ -22,7 +22,7 @@ dependencies = [
     'feedparser>=6.0',
     'cssutils',  # CSS parsing for hidden-content removal in fetchers/_html.py
     'selectolax>=1.0.2',  # HTML parsing (lexbor backend) for fetchers/_html.py
-    'wordloom>=0.10.1',  # Prompts file format (anya.loom.toml)
+    'wordloom>=0.11.0',  # Prompts file format (anya.loom.toml); template() for fencing untrusted values
 ]
 
 [project.optional-dependencies]

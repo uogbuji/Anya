@@ -5,6 +5,10 @@ default = "fast"                     # used when inference() omits model=
 fast = "or-haiku"
 best-reasoning = "or-opus"
 cheapest = "local-qwen"
+# A list is a fallback chain: try each in order until one answers.
+sturdy = ["or-deepseek-free", "or-haiku", "local-qwen"]
+# Decision models for anya.decide; can end in a chat model, which decide() emulates.
+decider = ["or-decider-free", "or-decider", "local-qwen"]
 
 # OpenRouter: cloud, broad model menu. `provider = "openrouter"` is sugar
 # that fills in base_url and picks up OPENROUTER_API_KEY from env.
@@ -24,6 +28,17 @@ model = "meta-llama/llama-3.3-70b-instruct"
 [models.backends.or-deepseek-free]
 provider = "openrouter"
 model = "deepseek/deepseek-v4-flash:free"
+
+# Decision models: OpenRouter's (alpha) Decisions API, used only by anya.decide.
+[models.backends.or-decider-free]
+provider = "openrouter"
+api = "decisions"
+model = "perplexity/pplx-decider-v1.3:free"
+
+[models.backends.or-decider]
+provider = "openrouter"
+api = "decisions"
+model = "perplexity/pplx-decider-v1.2"
 
 # Local: any OpenAI-compatible server. oMLX is the preferred local runner —
 # use a grammar-capable build for native JSON-schema support.
