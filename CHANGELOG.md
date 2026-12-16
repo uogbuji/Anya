@@ -8,7 +8,7 @@ For interim changes not yet earmarked for a particular release, can use this hea
 
 Note: versions before 0.4.0 were never formally released; their entries are kept as a working log.
 
-## [Unreleased] - 0.5.0: Model fallback chains, decision models, fenced untrusted prompt values, recent-only search.
+## [0.5.0] - [Unreleased]: Model fallback chains, decision models, fenced untrusted prompt values, recent-only search. crawl4ai compose fix.
 
 ### Added
 - **Model fallback chains.** A `[models.aliases]` entry can be a list of backends (or other aliases); `inference()` tries each in order until one answers. A backend that fails as unavailable (timeout, no connection, HTTP 401/402/403/404/408/429 or 5xx) is skipped for the rest of the job run; links other than the last run without SDK retries; a chain shares one 360s budget. See `anya.cascade`. `AnyaConfig.resolve_chain()` returns a selector's chain; `resolve()` still returns its first backend.
@@ -21,6 +21,9 @@ Note: versions before 0.4.0 were never formally released; their entries are kept
 ### Changed
 - **Requires WordLoom 0.11.0.** Prompts render through WordLoom's `template()` (PEP 750). Placeholders must be plain `{name}`: attribute/index access, conversions, and format specs now raise `ValueError` when a prompts file loads.
 - `WebSearcher.search()` takes an optional keyword `max_age_days`. `search_web()` leaves it out when it isn't set, so custom searchers without it keep working.
+
+### Fixed
+- `compose.yml`: the `crawl4ai` service restart-looped with `exec format error` on amd64 hosts (e.g. a DigitalOcean droplet). It was pinned to the `unclecode/crawl4ai:basic` digest, an arm64-only image that upstream no longer updates. It's now pinned to the multi-arch index digest of `unclecode/crawl4ai:0.9.6`, with `shm_size: 1gb` for Chromium and a longer healthcheck start period. DEPLOYMENT.md explains how to pin an index digest rather than a single platform's.
 
 ## [0.4.0] - 20261127: Python 3.14 version floor bump, and concomitant fixes.
 

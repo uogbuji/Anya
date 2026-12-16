@@ -51,15 +51,20 @@ services:
   # crawl4ai fetcher for JS-heavy / bot-blocked pages. anya reaches it at the URL in
   # config.toml [fetch] crawl4ai_base_url (set it to http://crawl4ai:11235 for this network).
   crawl4ai:
-    # Pinned by digest so a moved `:basic` tag can't silently change what runs. The tag stays
-    # as a readable label; the digest is what actually gets pulled. To take a newer build later,
-    # re-fetch the digest and replace it here:
-    #   docker buildx imagetools inspect unclecode/crawl4ai:basic
-    image: unclecode/crawl4ai:basic@sha256:576b8cc98724f1c714d8fc7306758531588b1c5f07667700f4fae89d3861ec67
+    # Pinned by digest so a moved tag can't silently change what runs. The tag stays as a
+    # readable label; the digest is what actually gets pulled. Pin the multi-arch *index*
+    # digest (the top-level "Digest:" from the command below), never one platform's manifest:
+    # an index lets each host pull its own architecture (amd64 droplet, arm64 Mac); a
+    # platform digest locks every host to that one, and the others fail with
+    # `exec format error`. (The old `:basic` tag was arm64-only and is no longer updated.)
+    #   docker buildx imagetools inspect unclecode/crawl4ai:0.9.6
+    image: unclecode/crawl4ai:0.9.6@sha256:4603d7c4d69769673dfa1214fa9abbcac2a874d4d9af07d784782af528b65c68
     profiles: ['crawl']
     restart: unless-stopped
     expose:
       - '11235'
+    # Chromium needs more shared memory than Docker's 64MB default (upstream uses 1gb).
+    shm_size: '1gb'
     healthcheck:
       # Slim image: use the in-image interpreter, not curl/wget.
       test: ['CMD', 'python', '-c',
@@ -67,4 +72,4 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
-      start_period: 20s
+      start_period: 60s  # browser pool warm-up

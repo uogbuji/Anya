@@ -291,9 +291,19 @@ op run --env-file=.env -- docker compose up -d --build anya
 
 ### Updating crawl4ai
 
-crawl4ai is an upstream image referenced by the **mutable** tag `unclecode/crawl4ai:basic` — a
-tag that can change under you, with no signature or digest verification. Pull and restart it
-deliberately, not automatically:
+crawl4ai is an upstream image, pinned in `compose.yml` by tag *and* digest
+(`unclecode/crawl4ai:0.9.6@sha256:…`), so what runs only changes when you edit that line.
+To move to a newer release, look up its digest and replace the pinned line:
+
+```bash
+docker buildx imagetools inspect unclecode/crawl4ai:<version>
+```
+
+Use the top-level `Digest:` it prints: the multi-arch **index**, which lists a manifest per
+platform. Don't use one of the per-platform digests listed under it. A platform digest locks
+every host to that architecture, and the container on any other host restart-loops with
+`exec format error`. That's what happened with the old `:basic` tag, which was only ever
+built for arm64. Then pull and restart deliberately:
 
 ```bash
 op run --env-file=.env -- docker compose --profile crawl pull crawl4ai
